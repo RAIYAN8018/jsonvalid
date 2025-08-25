@@ -2,171 +2,496 @@ import os
 import json
 import json5
 import unicodedata
-from typing import List, Dict, Any
+from typing import List, Dict, Any, Optional, Tuple
 from dotenv import load_dotenv
 import openai
 import concurrent.futures
+import time
+import re
 
-# Load env variables
+# ===============================
+# Environment & OpenAI Client
+# ===============================
 load_dotenv()
 openai.api_key = os.getenv("OPENAI_API_KEY")
-MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-4.1")
+MODEL_NAME = os.getenv("OPENAI_MODEL", "gpt-4o")
 
 client = openai.OpenAI()
 
-# Key maps for supported languages
-KEY_MAPS = {
-    "English": {"question": "question", "answer": "answer", "question_type": "Question Type", "language": "Language"},
-    "Chinese": {"question": "问题", "answer": "答案", "question_type": "问题类型", "language": "语言"},
-    "Spanish": {"question": "pregunta", "answer": "respuesta", "question_type": "tipo de pregunta", "language": "idioma"},
-    "Arabic": {"question": "السؤال", "answer": "الإجابة", "question_type": "نوع السؤال", "language": "اللغة"},
-    "Hindi": {"question": "प्रश्न", "answer": "उत्तर", "question_type": "प्रश्न प्रकार", "language": "भाषा"},
-    "Russian": {"question": "Вопрос", "answer": "Ответ", "question_type": "Тип вопроса", "language": "Язык"},
-    "German": {"question": "Frage", "answer": "Antwort", "question_type": "Fragetyp", "language": "Sprache"},
-    "French": {"question": "question", "answer": "réponse", "question_type": "type de question", "language": "langue"}
-}
+# ===============================
+# Exceptions
+# ===============================
+class QuotaExceededException(Exception):
+    def __init__(self, message="OpenAI API quota exceeded"):
+        self.message = message
+        super().__init__(self.message)
 
-# Extra possible variants for keys across languages
-FALLBACK_KEYS = {
-    "question": ["question","pregunta","问题","вопрос","frage","السؤال","प्रश्न","вопрос","questão","въпрос"],
-    "answer": ["answer","Answer","respuesta","答案","ответ","Ответ","réponse","الإجابة","الاجابة","إجابة","اجابة","उत्तर"],
-    "question_type": ["question type","tipo de pregunta","问题类型","тип вопроса","fragetyp","نوع السؤال","प्रश्न प्रकार","type de question"],
-    "language": ["language","idioma","语言","язык","sprache","اللغة","भाषा","langue"]
+# ===============================
+# API Key Check
+# ===============================
+def check_api_key_validity() -> bool:
+    try:
+        response = client.models.list()
+        if response:
+            print("API key is valid. Proceeding with the task...")
+            return True
+    except openai.AuthenticationError:
+        print("Error: The API key is invalid. Please check your API key and try again.")
+        return False
+    except Exception as e:
+        print(f"Unexpected error: {str(e)}")
+        return False
+
+# ===============================
+# Key Maps (English canonical keys)
+# ===============================
+KEY_MAPS = {
+    "English": {
+        "question": "Question",
+        "discipline": "Discipline",
+        "language": "Language",
+        "grade": "Grade",
+        "explanation": "Explanation",
+        "competition_name": "Competition Name",
+        "competition_year": "Competition Year",
+        "question_number": "Question Number",
+        "difficulty": "Difficulty",
+        "question_type": "Question Type",
+        "answer": "Answer",
+    }
 }
 
 def normalize_key(key: str) -> str:
     return unicodedata.normalize("NFKC", key.strip().lower())
 
 def get_key_map_for_language(language: str) -> Dict[str, str]:
-    lang = language.strip().title()
-    return KEY_MAPS.get(lang, KEY_MAPS["English"])
+    # Always use English canonical keys for field extraction
+    return KEY_MAPS.get("English", KEY_MAPS["English"])
 
 def map_record_fields(record: Dict[str, Any], key_map: Dict[str, str]) -> Dict[str, Any]:
     normalized_record = {normalize_key(k): v for k, v in record.items()}
     mapped = {}
     for eng_key, local_key in key_map.items():
         val = normalized_record.get(normalize_key(local_key), "")
-        if not val:
-            for alt_key in FALLBACK_KEYS.get(eng_key, []):
-                if normalize_key(alt_key) in normalized_record:
-                    val = normalized_record[normalize_key(alt_key)]
-                    break
         mapped[eng_key] = val
     return mapped
 
-def get_system_prompt(question_type: str) -> str:
+# ===============================
+# Validation (LLM grading)
+# ===============================
+def get_system_prompt(question_type: str, target_lang: str) -> str:
     base = (
         "You are an expert educator, grader, and language expert specializing in mathematics, physics, and theoretical subjects. "
-        "Your task is to evaluate the correctness of a given question and its provided answer in any language, including but not limited to English, Spanish, French, Chinese, Arabic, Russian, Hindi, and others. "
-        "Follow these steps precisely, regardless of the language:\n"
-        "1. Assess the provided answer for accuracy based on the given question. Ensure to check for logical consistency, correctness in mathematical or scientific reasoning, and clarity in the language used.\n"
-        "2. If the answer is incorrect or lacks completeness, provide a detailed correction. Make sure to preserve the technical rigor and conceptual clarity while correcting.\n"
-        "3. Identify any ambiguous language or missing information in the answer. If the question involves mathematical or scientific formulas, preserve and correct them with exact LaTeX formatting.\n"
-        "4. If needed, clarify the wording of the answer to ensure it is precise and unambiguous, without altering the meaning or changing the core content.\n"
-        "5. Consider linguistic nuances in different languages and ensure that translations or explanations respect the integrity of the original content. Adapt your reasoning style to the conventions and standards of each language used in the question and answer.\n"
-        "6. If the answer includes any mathematical or scientific symbols, LaTeX expressions, or formulas, preserve them exactly and correct only when necessary.\n"
-        "Return valid JSON ONLY, in the following format:\n"
-        "{\"valid\": bool, \"reason\": str, \"corrected_answer\": str or null}\n"
-        "- \"valid\": True if the answer is correct, False if it's not.\n"
-        "- \"reason\": Provide a clear explanation of why the answer is correct or incorrect. Be as specific as possible, pointing out any errors in logic, calculation, or phrasing.\n"
-        "- \"corrected_answer\": Provide the corrected answer if the original answer was wrong. If the answer was correct, this should be null.\n"
-        "Ensure that your reasoning is clear, concise, and well-structured. If corrections are needed, provide a complete and accurate solution. Always preserve the original intent and meaning of the answer while making corrections."
+        "Your task is to evaluate the correctness of a given question and its provided answer in any language. "
+        "Follow these steps precisely:\n"
+        "1. Assess the provided answer for accuracy based on the given question. Check logical consistency and correctness.\n"
+        "2. If incorrect or incomplete, provide a corrected final **Answer** and a step-by-step **Explanation** (clear, conversational, rigorous). Use LaTeX for math when appropriate.\n"
+        "3. Ensure the **Explanation** is internally consistent with the final **Answer**.\n"
+        "Return valid JSON ONLY in this format:\n"
+        "{\"valid\": bool, \"reason\": str, \"corrected_answer\": str or null, \"corrected_explanation\": str or null}\n"
+        "- valid: True if the answer is correct, else False.\n"
+        "- reason: Why correct/incorrect.\n"
+        "- corrected_answer: Provide only if original answer is wrong.\n"
+        "- corrected_explanation: Provide only if the original explanation is wrong.\n"
+        f"IMPORTANT: Write all your fields (reason, corrected_answer, corrected_explanation) strictly in {target_lang}. "
+        "If the input is in a different language, translate your outputs into the target language."
     )
-
-
-    qt = question_type.lower()
-    if qt in ("explanation", "exp"): return base + " The answer should be a detailed explanation."
-    elif qt in ("short answer", "short"): return base + " The answer should be concise and precise."
-    elif qt in ("multiple choice", "mcq"): return base + " The answer must be one of the provided options. Verify correctness."
-    elif qt in ("true/false", "truefalse"): return base + " The answer must be either 'True' or 'False'."
-    else: return base + " The answer type is unspecified; check for correctness generally."
+    qt = (question_type or "").strip().lower()
+    if qt in ("explanation", "exp"):
+        # Nudge the model for EXP: explanation-only
+        return base + " For EXP problems, put the full solution ONLY in corrected_explanation and leave corrected_answer null."
+    elif qt in ("short answer", "sa"):
+        return base + " The answer should be concise and precise."
+    elif qt in ("multiple choice", "multi"):
+        return base + " The answer must be one of the provided options and the reasoning should be clear."
+    elif qt in ("true/false", "tf"):
+        return base + " The answer must be either 'True' or 'False', explained simply."
+    else:
+        return base + " Provide a clear, step-by-step explanation."
 
 def extract_json_substring(s: str) -> str:
     start = s.find("{")
     end = s.rfind("}")
     return s[start:end+1] if start != -1 and end != -1 and end > start else s
 
-def call_openai(question: str, answer: str, question_type: str) -> Dict[str, Any]:
-    system_prompt = get_system_prompt(question_type)
+def call_openai(question: str, answer: str, question_type: str, target_lang: str) -> Dict[str, Any]:
+    system_prompt = get_system_prompt(question_type, target_lang)
     prompt = f"Question:\n{question}\n\nAnswer:\n{answer}"
     try:
         response = client.chat.completions.create(
             model=MODEL_NAME,
-            temperature=0.65,
-            messages=[{"role":"system","content":system_prompt},{"role":"user","content":prompt}],
-            max_tokens=1000
+            temperature=0.8,
+            messages=[{"role": "system", "content": system_prompt},
+                      {"role": "user", "content": prompt}],
+            max_tokens=2000
         )
         raw = response.choices[0].message.content
         json_text = extract_json_substring(raw)
-        try: result = json.loads(json_text)
-        except json.JSONDecodeError: result = json5.loads(json_text)
+        try:
+            result = json.loads(json_text)
+        except json.JSONDecodeError:
+            result = json5.loads(json_text)
         return result
+    except openai.RateLimitError as e:
+        error_msg = str(e)
+        if 'insufficient_quota' in error_msg.lower() or 'quota' in error_msg.lower():
+            raise QuotaExceededException(f"OpenAI API quota exceeded: {error_msg}")
+        else:
+            return {"valid": False, "reason": f"Rate limit error: {error_msg}", "corrected_answer": None, "corrected_explanation": None}
+    except openai.AuthenticationError as e:
+        return {"valid": False, "reason": f"Authentication error: {str(e)}", "corrected_answer": None, "corrected_explanation": None}
     except Exception as e:
-        return {"valid": False, "reason": f"OpenAI API error: {str(e)}", "corrected_answer": None}
+        return {"valid": False, "reason": f"OpenAI API error: {str(e)}", "corrected_answer": None, "corrected_explanation": None}
 
+# ===============================
+# MC helpers (no extra fields in output)
+# ===============================
+_letter_text_re = re.compile(r"\s*[\(\[]?([A-Za-z])[\)\].]?\s*(.*)")
+
+def _extract_letter_and_text(s: str) -> Tuple[Optional[str], str]:
+    if not isinstance(s, str):
+        return None, str(s)
+    m = _letter_text_re.match(s)
+    if m:
+        return m.group(1).upper(), m.group(2).strip()
+    return None, s.strip()
+
+def _build_options_map(options: Any) -> Dict[str, str]:
+    """
+    Returns a map like {"A": "10", "B": "20", ...}
+    Supports list[str] (e.g., ["A) 10", "B) 20"]) or dict values containing such strings.
+    """
+    out: Dict[str, str] = {}
+    if isinstance(options, list):
+        for item in options:
+            letter, text = _extract_letter_and_text(item)
+            if letter:
+                out[letter] = text
+    elif isinstance(options, dict):
+        for _, v in options.items():
+            letter, text = _extract_letter_and_text(v)
+            if letter:
+                out[letter] = text
+    return out
+
+def _coerce_answer_to_option_text(record: Dict[str, Any], candidate: Optional[str]) -> Optional[str]:
+    """
+    Force the candidate answer to match one of the option TEXTS.
+    If candidate is 'B' or '(B)', returns the text behind B (e.g., '20').
+    If candidate equals the text itself (e.g., '20'), returns it unchanged if present.
+    If we cannot map, return None (caller decides fallback without adding extra fields).
+    """
+    if candidate is None:
+        return None
+
+    options = record.get("options", record.get("Options"))
+    if not options:
+        return None
+
+    omap = _build_options_map(options)  # {"A": "10", "B": "20", ...}
+    if not omap:
+        return None
+
+    cand = str(candidate).strip()
+    # If candidate looks like a labeled option, map to its text
+    c_letter, c_text = _extract_letter_and_text(cand)
+    if c_letter and c_letter in omap:
+        return omap[c_letter]
+
+    # Direct text match?
+    if c_text and c_text in omap.values():
+        return c_text
+    if cand in omap.values():
+        return cand
+
+    # Sometimes candidate may be like "B) 20" exactly
+    parts = re.split(r"\s+", cand, maxsplit=1)
+    if parts and len(parts) == 2:
+        _, maybe_text = _extract_letter_and_text(cand)
+        if maybe_text in omap.values():
+            return maybe_text
+
+    return None
+
+# ===============================
+# MC explanation consistency helpers
+# ===============================
+_num_re = re.compile(r"[-+]?\d+(?:\.\d+)?")
+
+def _extract_numbers(s: str) -> list:
+    if not isinstance(s, str):
+        return []
+    return [n for n in _num_re.findall(s)]
+
+def _needs_explanation_fix(final_answer_text: str, explanation: str) -> bool:
+    """
+    Heuristic: if the final answer contains a number and the explanation never mentions that number,
+    we likely need to fix the explanation. If the answer is non-numeric, skip fixing.
+    """
+    ans_nums = _extract_numbers(final_answer_text)
+    if not ans_nums:
+        return False
+    exp_nums = _extract_numbers(explanation or "")
+    return not any(a in exp_nums for a in ans_nums)
+
+def _format_options_for_prompt(options: Any) -> str:
+    if isinstance(options, list):
+        return "\n".join(str(x) for x in options)
+    if isinstance(options, dict):
+        return "\n".join(str(v) for v in options.values())
+    return ""
+
+def _fix_mc_explanation_in_language(
+    question: str,
+    options: Any,
+    final_answer_text: str,
+    explanation: str,
+    language: str
+) -> str:
+    """
+    Rewrite the explanation so it logically leads to the final_answer_text.
+    Output must be in the given language. Returns the revised explanation text.
+    """
+    options_block = _format_options_for_prompt(options)
+    system = (
+        f"You are a careful educator. Rewrite the explanation so that it is internally consistent and correctly justifies "
+        f"the final answer: {final_answer_text}. Use the target language: {language}. "
+        "Preserve LaTeX if present. Do not mention contradictions or previous wrong values. "
+        "Return only the final explanation text, no preface."
+    )
+    user = (
+        f"Question:\n{question}\n\n"
+        f"Options:\n{options_block}\n\n"
+        f"Final answer (must be justified): {final_answer_text}\n\n"
+        f"Current explanation (may be inconsistent):\n{explanation}"
+    )
+    try:
+        rsp = client.chat.completions.create(
+            model=MODEL_NAME,
+            temperature=0.2,
+            messages=[{"role": "system", "content": system},
+                      {"role": "user", "content": user}],
+            max_tokens=1200
+        )
+        fixed = rsp.choices[0].message.content.strip()
+        return fixed or explanation
+    except openai.RateLimitError as e:
+        msg = str(e)
+        if "insufficient_quota" in msg.lower() or "quota" in msg.lower():
+            raise QuotaExceededException(f"Explanation-fix quota exceeded: {msg}")
+        return explanation
+    except openai.AuthenticationError as e:
+        raise QuotaExceededException(f"Authentication error during explanation-fix: {str(e)}")
+    except Exception:
+        return explanation
+
+# ===============================
+# Main record validator
+# ===============================
 def validate_record(record: Dict[str, Any]) -> Dict[str, Any]:
-    lang = "English"
-    normalized_record = {normalize_key(k): v for k, v in record.items()}
-    for possible_lang_key in FALLBACK_KEYS["language"]:
-        if normalize_key(possible_lang_key) in normalized_record:
-            lang = normalized_record[normalize_key(possible_lang_key)]
-            break
-
-    key_map = get_key_map_for_language(lang)
+    """
+    - Keeps the record language unchanged; does NOT translate here.
+    - EXP: put the full solution in 'answer' and REMOVE 'explanation'.
+    - Multi: ensure final 'answer' is the option TEXT. If LLM suggests an unmappable answer, try coercing the original; otherwise keep as-is.
+    - If MC explanation is inconsistent with the final answer, rewrite it in the same language.
+    - No extra helper keys are added.
+    """
+    key_map = get_key_map_for_language("English")
     mapped = map_record_fields(record, key_map)
     question = mapped.get("question", "")
     answer = mapped.get("answer", "")
     question_type = mapped.get("question_type", "unspecified")
 
-    result = call_openai(question, answer, question_type)
-    new_rec = record.copy()
-    if result.get("valid", False):
-        new_rec["_validation"] = {"valid": True, "reason": result.get("reason")}
-    else:
-        if result.get("corrected_answer"):
-            new_rec[key_map["answer"]] = result["corrected_answer"]
-            new_rec["_validation"] = {"valid": False,"reason": result.get("reason"),"corrected": True}
-        else:
-            new_rec["_validation"] = {"valid": False,"reason": result.get("reason"),"corrected": False}
-    return new_rec
+    # Language to keep
+    record_lang = str(record.get("Language", mapped.get("language", "English"))) or "English"
 
+    try:
+        result = call_openai(question, answer, question_type, record_lang)
+        new_rec = record.copy()
+        qt_norm = (question_type or "").strip().lower()
+
+        # ---------- EXP behavior ----------
+        if qt_norm in {"exp", "explanation"}:
+            corrected_expl = result.get("corrected_explanation")
+            corrected_ans  = result.get("corrected_answer")
+            # Prefer corrected_explanation, else corrected_answer, else existing explanation, else existing answer
+            final_text = corrected_expl or corrected_ans or new_rec.get("explanation") or new_rec.get("answer", "")
+            new_rec["answer"] = final_text
+            # Remove 'explanation' completely for EXP
+            if "explanation" in new_rec:
+                del new_rec["explanation"]
+
+        # ---------- MC behavior ----------
+        elif qt_norm in {"multi", "multiple choice", "multiple-choice"}:
+            # Update explanation if provided by model (kept in original language)
+            corrected_expl = result.get("corrected_explanation")
+            if corrected_expl:
+                new_rec["explanation"] = corrected_expl
+
+            corrected_ans = result.get("corrected_answer")
+            candidate = corrected_ans if corrected_ans else new_rec.get("answer", "")
+            coerced = _coerce_answer_to_option_text(new_rec, candidate)
+            if coerced is not None:
+                new_rec["answer"] = coerced
+            else:
+                # Try to coerce the original answer (e.g., 'B' -> '25')
+                coerced_orig = _coerce_answer_to_option_text(new_rec, new_rec.get("answer", ""))
+                if coerced_orig is not None:
+                    new_rec["answer"] = coerced_orig
+                # otherwise keep as-is
+
+            # Ensure MC explanation consistent with final answer
+            final_answer_text = str(new_rec.get("answer", ""))
+            current_expl = str(new_rec.get("explanation", "") or "")
+            if _needs_explanation_fix(final_answer_text, current_expl):
+                options = new_rec.get("options", new_rec.get("Options"))
+                fixed_expl = _fix_mc_explanation_in_language(
+                    question=question,
+                    options=options,
+                    final_answer_text=final_answer_text,
+                    explanation=current_expl,
+                    language=record_lang
+                )
+                if fixed_expl:
+                    new_rec["explanation"] = fixed_expl
+
+        # ---------- Other types ----------
+        else:
+            corrected_expl = result.get("corrected_explanation")
+            if corrected_expl:
+                new_rec["explanation"] = corrected_expl
+            corrected_ans = result.get("corrected_answer")
+            if corrected_ans:
+                new_rec["answer"] = corrected_ans
+
+        # Defensive cleanup: never ship helper keys
+        for k in ["_validation", "explanation_status", "_mc_warning", "mc"]:
+            if k in new_rec:
+                del new_rec[k]
+
+        return new_rec
+
+    except QuotaExceededException:
+        raise
+
+# ===============================
+# Translation utilities
+# ===============================
+def _norm_lang(name: Optional[str]) -> str:
+    if not name:
+        return "english"
+    name = name.strip().lower()
+    aliases = {
+        "en": "english", "eng": "english",
+        "english (us)": "english", "english (uk)": "english",
+        "বাংলা": "bengali", "русский": "russian",
+        "中文": "chinese", "zh": "chinese",
+        "es": "spanish", "fr": "french", "de": "german",
+        "ar": "arabic", "hi": "hindi",
+    }
+    return aliases.get(name, name)
+
+def _translate_text_to_english(text: str, tcache: Dict[str, str]) -> str:
+    """Translate a single string to English with caching. Preserves LaTeX/formatting."""
+    if not isinstance(text, str) or not text.strip():
+        return text
+    if text in tcache:
+        return tcache[text]
+
+    prompt = (
+        "Translate the following text into English.\n"
+        "- Preserve formatting, punctuation, numbers, and LaTeX exactly.\n"
+        "- Keep list markers (e.g., 'A)', '(a)', '-', '•') as-is.\n"
+        "- Do not translate variable names, math symbols, or code.\n"
+        "- If the text is already in English, return it unchanged.\n\n"
+        f"Text:\n{text}"
+    )
+    try:
+        rsp = client.chat.completions.create(
+            model=MODEL_NAME,
+            temperature=0.2,
+            messages=[{"role": "user", "content": prompt}],
+            max_tokens=1500
+        )
+        out = rsp.choices[0].message.content.strip() if rsp.choices else text
+        if not out:
+            out = text
+    except openai.RateLimitError as e:
+        msg = str(e)
+        if "insufficient_quota" in msg.lower() or "quota" in msg.lower():
+            raise QuotaExceededException(f"Translation quota exceeded: {msg}")
+        out = text
+    except openai.AuthenticationError as e:
+        raise QuotaExceededException(f"Authentication error during translation: {str(e)}")
+    except Exception:
+        out = text
+
+    tcache[text] = out
+    return out
+
+def _translate_value_recursive_to_english(value: Any, tcache: Dict[str, str]):
+    """Translate any string(s) inside lists/dicts recursively to English."""
+    if isinstance(value, str):
+        return _translate_text_to_english(value, tcache)
+    if isinstance(value, list):
+        return [_translate_value_recursive_to_english(v, tcache) for v in value]
+    if isinstance(value, dict):
+        # Translate only values; keep keys unchanged
+        return {k: _translate_value_recursive_to_english(v, tcache) for k, v in value.items()}
+    # Numbers, bools, None → pass through
+    return value
+
+def gpt_translate_text(text_record: Dict[str, Any], target_language: Optional[str] = None) -> Dict[str, Any]:
+    """
+    Policy:
+      - For English download/view: translate *every* string value to English (including nested 'options', dicts, lists).
+      - For non-English: pass through values unchanged (explanations remain in input language).
+      - Keys stay as-is; only values change.
+    """
+    tl_raw = target_language or text_record.get("Language", "English")
+    tl = _norm_lang(tl_raw)
+
+    SKIP_FIELDS = {"_validation", "explanation_status", "_mc_warning", "mc"}
+
+    if tl != "english":
+        out = {}
+        for k, v in text_record.items():
+            if k in SKIP_FIELDS:
+                continue
+            out[k] = v
+        return out
+
+    # English target → translate all string values recursively
+    tcache: Dict[str, str] = {}
+    translated: Dict[str, Any] = {}
+    for key, value in text_record.items():
+        if key in SKIP_FIELDS:
+            continue
+        translated[key] = _translate_value_recursive_to_english(value, tcache)
+
+    # Force the language field to "English" ONLY for the English export
+    translated["Language"] = "English"
+    return translated
+
+# ===============================
+# Parallel Processing
+# ===============================
 def process_records_parallel(records: List[Dict[str, Any]], max_workers: int = 5) -> List[Dict[str, Any]]:
-    results = [None]*len(records)
+    results: List[Optional[Dict[str, Any]]] = [None] * len(records)
     with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
         futures = {executor.submit(validate_record, rec): i for i, rec in enumerate(records)}
         for future in concurrent.futures.as_completed(futures):
             idx = futures[future]
-            results[idx] = future.result()
-    return results
+            try:
+                results[idx] = future.result()
+            except QuotaExceededException:
+                for f in futures:
+                    f.cancel()
+                raise
+    return [r for r in results if r is not None]
 
-def gpt_translate_text(text_record: Dict[str, Any], target_language: str = "English") -> Dict[str, Any]:
-    """
-    Translate all keys and values of a JSON record to the target language (default English).
-    Preserves JSON structure and returns a valid dict.
-    """
-    # Convert the record to JSON string for GPT prompt
-    record_str = json.dumps(text_record, ensure_ascii=False)
-    prompt = (
-        f"Translate this JSON to {target_language}, converting both keys and values. "
-        f"Preserve JSON structure exactly. Return valid JSON only.\n{record_str}"
-    )
-
-    try:
-        response = client.chat.completions.create(
-            model=MODEL_NAME,
-            temperature=0.5,
-            messages=[{"role": "user", "content": prompt}],
-            max_tokens=1000
-        )
-        raw = response.choices[0].message.content
-        json_text = extract_json_substring(raw)
-        try:
-            translated = json.loads(json_text)
-        except json.JSONDecodeError:
-            translated = json5.loads(json_text)
-        return translated
-    except Exception as e:
-        # Fallback: return original record if translation fails
-        print(f"Translation failed: {e}")
-        return text_record
-
+# ===============================
+# Entry Check
+# ===============================
+if not check_api_key_validity():
+    exit(1)
